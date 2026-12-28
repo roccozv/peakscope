@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0B0F14"/>
+  <rect x="28" y="28" width="456" height="456" rx="88" stroke="#1E2B38" stroke-width="4"/>
+  <!-- Horizon ticks -->
+  <line x1="76" y1="306" x2="108" y2="306" stroke="#F2A93B" stroke-width="6" stroke-linecap="round"/>
+  <line x1="404" y1="306" x2="436" y2="306" stroke="#F2A93B" stroke-width="6" stroke-linecap="round"/>
+  <line x1="256" y1="76" x2="256" y2="104" stroke="#F2A93B" stroke-width="6" stroke-linecap="round"/>
+  <!-- Distant skyline silhouette -->
+  <path d="M56 364 L132 288 L174 316 L256 176 L328 292 L374 248 L456 364" stroke="#F4F9FF" stroke-width="14" stroke-linejoin="round" stroke-linecap="round"/>
+  <!-- Subtle inner ridge -->
+  <path d="M104 388 L194 316 L256 248 L308 324 L374 298 L412 388" stroke="#8FB0C9" stroke-width="6" stroke-linejoin="round" stroke-linecap="round" opacity="0.65"/>
+  <!-- Reticle summit dot -->
+  <circle cx="256" cy="176" r="14" fill="#F2A93B"/>
+  <line x1="256" y1="126" x2="256" y2="156" stroke="#F2A93B" stroke-width="5" stroke-linecap="round"/>
+</svg>
