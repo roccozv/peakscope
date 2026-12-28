@@ -345,7 +345,8 @@ select:focus-visible {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 4px 9px;
+  max-width: 150px;
+  padding: 3px 8px;
   border-radius: 7px;
   background: rgba(11, 16, 22, 0.78);
   border: 1px solid rgba(244, 249, 255, 0.22);
@@ -368,7 +369,10 @@ select:focus-visible {
 }
 
 .peak-pill-name {
-  font-size: 0.74rem;
+  max-width: 134px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 0.71rem;
   font-weight: 600;
   letter-spacing: 0.01em;
   line-height: 1.15;
@@ -378,7 +382,7 @@ select:focus-visible {
 .peak-pill-meta {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.63rem;
+  font-size: 0.6rem;
   font-weight: 500;
   line-height: 1.15;
   color: var(--ink-secondary);
@@ -546,15 +550,16 @@ select:focus-visible {
 .compass-readout-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
   justify-content: center;
+  max-width: 100%;
 }
 
 .telemetry-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  max-width: calc(100vw - 24px);
   padding: 4px 10px;
   border-radius: var(--radius-pill);
   background: var(--glass-bg);
@@ -563,8 +568,18 @@ select:focus-visible {
   -webkit-backdrop-filter: blur(10px);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.68rem;
+  font-size: 0.66rem;
   color: var(--ink-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.telemetry-loc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 140px;
 }
 
 .telemetry-pill strong {
@@ -850,6 +865,10 @@ input[type='range']::-moz-range-thumb {
   border-radius: var(--radius-pill);
   background: rgba(244, 249, 255, 0.08);
   gap: 3px;
+}
+
+.segmented.three {
+  grid-template-columns: repeat(3, 1fr);
 }
 
 .segmented button {

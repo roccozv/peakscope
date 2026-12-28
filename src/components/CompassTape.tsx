@@ -111,25 +111,29 @@ export function CompassTape({
         <div className={`telemetry-pill ${mode === 'demo' ? 'accent' : ''}`}>
           <span className={`status-dot ${statusState}`} />
           <strong>{mode === 'demo' ? 'DEMO' : 'LIVE AR'}</strong>
+          {mode === 'demo' && (
+            <>
+              <span>·</span>
+              <span className="telemetry-loc">{locationLabel}</span>
+            </>
+          )}
+          {observerElevM !== null && (
+            <>
+              <span>·</span>
+              <span>{formatElevation(observerElevM, units)}</span>
+            </>
+          )}
+          {mode === 'ar' && observerElevM !== null && (
+            <>
+              <span>·</span>
+              <span>{pitchDeg >= 0 ? `+${Math.round(pitchDeg)}°` : `${Math.round(pitchDeg)}°`}</span>
+            </>
+          )}
           <span>·</span>
-          <span>{locationLabel}</span>
-        </div>
-
-        {observerElevM !== null && (
-          <div className="telemetry-pill">
-            <span>{formatElevation(observerElevM, units)}</span>
-            <span>·</span>
-            <span>{pitchDeg >= 0 ? `+${Math.round(pitchDeg)}°` : `${Math.round(pitchDeg)}°`}</span>
-          </div>
-        )}
-
-        <div className="telemetry-pill">
           <span>
-            {statusState === 'loading'
+            {statusState === 'loading' || statusState === 'error'
               ? statusText
-              : statusState === 'error'
-                ? statusText
-                : `${peakCount} peaks`}
+              : `${peakCount} peaks`}
           </span>
         </div>
       </div>

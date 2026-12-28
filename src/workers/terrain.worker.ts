@@ -40,7 +40,7 @@ function buildRadialTerrainMesh(
   nR: number,
   stage: 'coarse' | 'fine',
 ): TerrainMeshData {
-  const minR = 80;
+  const minR = 90;
   const maxR = 150_000;
   const logMin = Math.log(minR);
   const logMax = Math.log(maxR);

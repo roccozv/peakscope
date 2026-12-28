@@ -91,13 +91,31 @@ export const SILHOUETTE_FRAGMENT = /* glsl */ `
       max(max(n4.a, n5.a), max(n6.a, n7.a))
     );
 
-    // Outer skyline edge (terrain-to-sky transition)
+    // Outer skyline edge (terrain-to-sky transition above or beside terrain,
+    // excluding downward neighbors so bottom mesh edges never draw false skylines)
+    float skyAboveOrSide = min(
+      min(n0.a, n1.a),
+      min(n3.a, min(n6.a, n7.a))
+    );
+    // Sky-side soft edge only checks below/sideways neighbors so sky pixels
+    // beneath a near-clip edge never draw a stray white line
+    float terrainBelowOrSide = max(
+      max(n0.a, n1.a),
+      max(n2.a, max(n4.a, n5.a))
+    );
     float skylineEdge = 0.0;
-    if (cAlpha > 0.5 && minNeighborAlpha < 0.5) {
+    if (cAlpha > 0.5 && skyAboveOrSide < 0.5) {
       skylineEdge = 1.0;
-    } else if (cAlpha < 0.5 && maxNeighborAlpha > 0.5) {
+    } else if (cAlpha < 0.5 && terrainBelowOrSide > 0.5) {
       skylineEdge = 0.42;
     }
+    float refDist = cAlpha > 0.5
+      ? cDist
+      : max(
+          max(n0.a * unpackDist(n0), n1.a * unpackDist(n1)),
+          max(n2.a * unpackDist(n2), max(n4.a * unpackDist(n4), n5.a * unpackDist(n5)))
+        );
+    skylineEdge *= smoothstep(0.08, 0.13, refDist);
 
     // Internal foreground ridge discontinuity (drawn on the closer ridge side)
     float ridgeEdge = 0.0;
@@ -112,10 +130,12 @@ export const SILHOUETTE_FRAGMENT = /* glsl */ `
       maxJump = max(maxJump, unpackDist(n6) - cDist);
       maxJump = max(maxJump, unpackDist(n7) - cDist);
 
-      // Subtle atmospheric perspective fade on distant internal ridges
+      // Subtle atmospheric perspective fade on distant internal ridges,
+      // and suppress flat city/valley-floor lines within ~250-500 m of observer
       float threshold = mix(0.026, 0.044, cDist);
       float strength = smoothstep(threshold, threshold * 2.2, maxJump);
-      ridgeEdge = strength * mix(0.88, 0.42, cDist);
+      float nearFade = smoothstep(0.18, 0.28, cDist);
+      ridgeEdge = strength * nearFade * mix(0.88, 0.42, cDist);
     }
 
     // Subtle dark backing directly under skyline so white line reads cleanly against bright snow/sky
@@ -129,11 +149,13 @@ export const SILHOUETTE_FRAGMENT = /* glsl */ `
       float skyT = smoothstep(-0.08, 0.46, elevAngle);
       vec3 horizonCol = vec3(0.18, 0.27, 0.36);
       vec3 zenithCol = vec3(0.04, 0.07, 0.12);
-      vec3 bgCol = mix(horizonCol, zenithCol, skyT);
+      vec3 skyCol = mix(horizonCol, zenithCol, skyT);
 
       // Subtle warm alpine glow band right at horizon
       float glow = exp(-abs(elevAngle) * 14.0) * 0.16;
-      bgCol += vec3(0.95, 0.66, 0.28) * glow;
+      skyCol += vec3(0.95, 0.66, 0.28) * glow;
+
+      vec3 bgCol = mix(vec3(0.08, 0.11, 0.15), skyCol, smoothstep(-0.08, 0.01, elevAngle));
 
       // Very subtle elevation haze cue on terrain body
       if (cAlpha > 0.5) {

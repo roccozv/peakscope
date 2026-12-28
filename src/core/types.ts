@@ -65,6 +65,8 @@ export interface TerrainMeshData {
   stage: 'coarse' | 'fine';
 }
 
+export type LabelDensity = 'minimal' | 'balanced' | 'detailed';
+
 export interface AppSettings {
   ridgeOpacity: number;
   maxDistanceKm: number;
@@ -72,6 +74,7 @@ export interface AppSettings {
   showOccluded: boolean;
   showAstro: boolean;
   units: UnitSystem;
+  labelDensity: LabelDensity;
 }
 
 export interface DemoPreset {
@@ -130,6 +133,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showOccluded: false,
   showAstro: true,
   units: 'metric',
+  labelDensity: 'balanced',
 };
 
 export interface WorkerRequestLoad {

@@ -144,7 +144,7 @@ export function scorePeakImportance(
   resolvedEleM: number,
   distM: number,
 ): number {
-  let score = resolvedEleM / 450; // 4500m peak => +10
+  let score = resolvedEleM / 300; // 2563m peak => +8.5, 1543m foothill => +5.1
   if (peak.prominenceM !== null) {
     score += Math.min(peak.prominenceM / 180, 12);
   }
@@ -153,10 +153,9 @@ export function scorePeakImportance(
   if (peak.type === 'volcano') score += 2.2;
   if (peak.eleM !== null) score += 1.0;
 
-  // Mild distance decay so close foreground landmarks stay legible
+  // Mild distance decay without boosting low foreground bumps over skyline peaks
   const distKm = distM / 1000;
   score -= Math.min(distKm * 0.035, 4.2);
-  if (distKm < 12) score += 1.8;
 
   return score;
 }

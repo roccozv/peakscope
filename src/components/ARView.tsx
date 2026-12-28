@@ -371,7 +371,8 @@ export function ARView({
             height: h,
             maxDistanceKm: settingsRef.current.maxDistanceKm,
             showOccluded: settingsRef.current.showOccluded,
-            maxLabels: 18,
+            labelDensity: settingsRef.current.labelDensity,
+            units: settingsRef.current.units,
             selectedPeakId: selectedPeakIdRef.current,
           },
         );
@@ -415,7 +416,12 @@ export function ARView({
     };
   }, []);
 
-  // Hide drag hint automatically after first interaction
+  // Auto-fade drag hint after 4.5s or immediately on first interaction
+  useEffect(() => {
+    const timer = window.setTimeout(() => setShowDragHint(false), 4500);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   const dismissHint = useCallback(() => {
     setShowDragHint(false);
   }, []);

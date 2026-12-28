@@ -193,6 +193,27 @@ export function CalibrationHUD({
           </div>
 
           <div className="control-group">
+            <span className="stat-label">Label Density</span>
+            <div className="segmented three">
+              {(['minimal', 'balanced', 'detailed'] as const).map((density) => (
+                <button
+                  key={density}
+                  id={`btn-density-${density}`}
+                  type="button"
+                  className={settings.labelDensity === density ? 'active' : ''}
+                  onClick={() => onUpdateSettings({ labelDensity: density })}
+                >
+                  {density === 'minimal'
+                    ? 'Minimal'
+                    : density === 'balanced'
+                      ? 'Balanced'
+                      : 'Detailed'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="control-group">
             <span className="stat-label">Units</span>
             <div className="segmented">
               <button
@@ -275,8 +296,8 @@ export function CalibrationHUD({
       {showDragHint && panel === 'none' && (
         <div className="drag-hint">
           {mode === 'ar'
-            ? 'Drag silhouette left/right to align with real mountains · Pinch to match zoom'
-            : 'Drag to pan around the skyline · Pinch or scroll to adjust FOV'}
+            ? 'Drag silhouette to align · Pinch to zoom'
+            : 'Drag to pan · Pinch or scroll for FOV'}
         </div>
       )}
 
