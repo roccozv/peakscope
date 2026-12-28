@@ -59,6 +59,8 @@ export interface ProjectedPeakLabel {
 
 export interface TerrainMeshData {
   positions: Float32Array;
+  normals: Float32Array;
+  elevations: Float32Array;
   dists: Float32Array;
   shades: Float32Array;
   indices: Uint32Array;
@@ -66,6 +68,7 @@ export interface TerrainMeshData {
 }
 
 export type LabelDensity = 'minimal' | 'balanced' | 'detailed';
+export type DemoTheme = 'alpine' | 'topo';
 
 export interface AppSettings {
   ridgeOpacity: number;
@@ -75,6 +78,9 @@ export interface AppSettings {
   showAstro: boolean;
   units: UnitSystem;
   labelDensity: LabelDensity;
+  demoTheme: DemoTheme;
+  /** User-calibrated 1× rear camera long-edge FOV (deg), persisted per device */
+  calibratedBaseFovDeg: number | null;
 }
 
 export interface DemoPreset {
@@ -134,6 +140,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showAstro: true,
   units: 'metric',
   labelDensity: 'balanced',
+  demoTheme: 'alpine',
+  calibratedBaseFovDeg: null,
 };
 
 export interface WorkerRequestLoad {

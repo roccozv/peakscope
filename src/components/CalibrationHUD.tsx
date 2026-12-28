@@ -1,15 +1,25 @@
 import { useState, type FormEvent } from 'react';
-import { DEMO_PRESETS, type AppSettings, type DemoPreset } from '../core/types';
+import {
+  DEMO_PRESETS,
+  type AppSettings,
+  type DemoPreset,
+  type DemoTheme,
+} from '../core/types';
 
 interface CalibrationHUDProps {
   mode: 'ar' | 'demo';
   vFovDeg: number;
+  zoomLevel: number;
+  minZoom: number;
   compassLocked: boolean;
   hasAlignmentOffset: boolean;
   dragYawDeg: number;
+  isFovCustomSaved: boolean;
   settings: AppSettings;
   activePresetId: string | null;
   onChangeFov: (fov: number) => void;
+  onSelectZoomPreset: (zoom: number) => void;
+  onAutoCalibrate: () => void;
   onToggleCompassLock: () => void;
   onResetAlignment: () => void;
   onUpdateSettings: (partial: Partial<AppSettings>) => void;
@@ -19,21 +29,32 @@ interface CalibrationHUDProps {
   showDragHint: boolean;
 }
 
-const FOV_PRESETS = [
-  { label: '0.5×', fov: 82 },
-  { label: '1×', fov: 60 },
-  { label: '2×', fov: 32 },
+const DEMO_FOV_PRESETS = [
+  { label: '0.5×', zoom: 0.5, fov: 84 },
+  { label: '1×', zoom: 1, fov: 58 },
+  { label: '2×', zoom: 2, fov: 31 },
+];
+
+const AR_ZOOM_PRESETS = [
+  { label: '0.5×', zoom: 0.5 },
+  { label: '1×', zoom: 1 },
+  { label: '2×', zoom: 2 },
 ];
 
 export function CalibrationHUD({
   mode,
   vFovDeg,
+  zoomLevel,
+  minZoom,
   compassLocked,
   hasAlignmentOffset,
   dragYawDeg,
+  isFovCustomSaved,
   settings,
   activePresetId,
   onChangeFov,
+  onSelectZoomPreset,
+  onAutoCalibrate,
   onToggleCompassLock,
   onResetAlignment,
   onUpdateSettings,
@@ -63,40 +84,69 @@ export function CalibrationHUD({
     }
   };
 
+  const toggleDemoTheme = () => {
+    const next: DemoTheme = settings.demoTheme === 'alpine' ? 'topo' : 'alpine';
+    onUpdateSettings({ demoTheme: next });
+  };
+
   return (
     <div className="hud-bottom">
       {panel === 'fov' && (
         <div className="hud-popover" role="dialog" aria-label="Camera field of view">
           <div className="drawer-header">
-            <span className="drawer-title">Camera Field of View (Vertical)</span>
+            <span className="drawer-title">
+              {mode === 'ar'
+                ? 'Lens Calibration (Vertical FOV)'
+                : 'Panorama Field of View'}
+            </span>
             <span className="control-value">{Math.round(vFovDeg)}°</span>
           </div>
           <div className="control-group">
             <input
               id="input-fov-slider"
               type="range"
-              min={20}
+              min={18}
               max={95}
               step={1}
               value={Math.round(vFovDeg)}
               onChange={(e) => onChangeFov(Number(e.target.value))}
             />
             <div className="control-label-row">
-              <span>Telephoto (20°)</span>
+              <span>Telephoto (18°)</span>
               <span>Ultrawide (95°)</span>
             </div>
           </div>
+          {mode === 'ar' && (
+            <div className="control-label-row" style={{ gap: 8 }}>
+              <span style={{ fontSize: '0.72rem', color: 'var(--ink-muted)' }}>
+                {isFovCustomSaved
+                  ? 'Saved for this camera lens (auto-adapts on rotate)'
+                  : 'Auto-matched to camera sensor & screen crop'}
+              </span>
+              <button
+                id="btn-auto-calibrate-popover"
+                type="button"
+                className="dock-btn active-soft"
+                style={{ height: 30, padding: '0 10px', fontSize: '0.72rem' }}
+                onClick={onAutoCalibrate}
+              >
+                Auto Reset
+              </button>
+            </div>
+          )}
         </div>
       )}
 
       {panel === 'settings' && (
-        <div className="hud-popover" role="dialog" aria-label="Settings and viewpoints">
+        <div className="hud-popover settings-drawer" role="dialog" aria-label="Settings and viewpoints">
           <div className="drawer-header">
-            <span className="drawer-title">HUD &amp; Viewpoint Settings</span>
+            <div className="drawer-title-group">
+              <span className="drawer-kicker mono">INSTRUMENT CONFIG</span>
+              <span className="drawer-title">Optics &amp; Viewpoints</span>
+            </div>
             <button
               type="button"
-              className="dock-btn"
-              style={{ minWidth: 32, height: 28, padding: '0 8px' }}
+              className="drawer-close-btn"
               onClick={() => setPanel('none')}
               aria-label="Close settings"
             >
@@ -104,138 +154,168 @@ export function CalibrationHUD({
             </button>
           </div>
 
-          <div className="control-group">
-            <div className="control-label-row">
-              <span>Ridge Overlay Opacity</span>
-              <span className="control-value">
-                {Math.round(settings.ridgeOpacity * 100)}%
-              </span>
-            </div>
-            <input
-              id="input-ridge-opacity"
-              type="range"
-              min={0.1}
-              max={1}
-              step={0.05}
-              value={settings.ridgeOpacity}
-              onChange={(e) =>
-                onUpdateSettings({ ridgeOpacity: Number(e.target.value) })
-              }
-            />
-          </div>
-
-          <div className="control-group">
-            <div className="control-label-row">
-              <span>Peak Range</span>
-              <span className="control-value">{settings.maxDistanceKm} km</span>
-            </div>
-            <input
-              id="input-max-distance"
-              type="range"
-              min={30}
-              max={150}
-              step={10}
-              value={settings.maxDistanceKm}
-              onChange={(e) =>
-                onUpdateSettings({ maxDistanceKm: Number(e.target.value) })
-              }
-            />
-          </div>
-
-          <div className="control-group">
-            <div className="control-label-row">
-              <span>Height Offset (tower/ridge)</span>
-              <span className="control-value">
-                {settings.elevOffsetM >= 0
-                  ? `+${settings.elevOffsetM} m`
-                  : `${settings.elevOffsetM} m`}
-              </span>
-            </div>
-            <input
-              id="input-elev-offset"
-              type="range"
-              min={-50}
-              max={200}
-              step={5}
-              value={settings.elevOffsetM}
-              onChange={(e) =>
-                onUpdateSettings({ elevOffsetM: Number(e.target.value) })
-              }
-            />
-          </div>
-
-          <div className="toggle-row">
-            <span>Show Hidden Peaks (behind ridges)</span>
-            <button
-              id="toggle-occluded"
-              type="button"
-              role="switch"
-              aria-checked={settings.showOccluded}
-              className={`switch-btn ${settings.showOccluded ? 'on' : ''}`}
-              onClick={() =>
-                onUpdateSettings({ showOccluded: !settings.showOccluded })
-              }
-            />
-          </div>
-
-          <div className="toggle-row">
-            <span>Sun / Moon Calibration Marker</span>
-            <button
-              id="toggle-astro"
-              type="button"
-              role="switch"
-              aria-checked={settings.showAstro}
-              className={`switch-btn ${settings.showAstro ? 'on' : ''}`}
-              onClick={() =>
-                onUpdateSettings({ showAstro: !settings.showAstro })
-              }
-            />
-          </div>
-
-          <div className="control-group">
-            <span className="stat-label">Label Density</span>
-            <div className="segmented three">
-              {(['minimal', 'balanced', 'detailed'] as const).map((density) => (
+          {mode === 'demo' && (
+            <div className="drawer-section">
+              <span className="section-label mono">RENDERING THEME</span>
+              <div className="segmented">
                 <button
-                  key={density}
-                  id={`btn-density-${density}`}
+                  id="btn-theme-alpine"
                   type="button"
-                  className={settings.labelDensity === density ? 'active' : ''}
-                  onClick={() => onUpdateSettings({ labelDensity: density })}
+                  className={settings.demoTheme === 'alpine' ? 'active' : ''}
+                  onClick={() => onUpdateSettings({ demoTheme: 'alpine' })}
                 >
-                  {density === 'minimal'
-                    ? 'Minimal'
-                    : density === 'balanced'
-                      ? 'Balanced'
-                      : 'Detailed'}
+                  ☀ Alpine Daylight
                 </button>
-              ))}
+                <button
+                  id="btn-theme-topo"
+                  type="button"
+                  className={settings.demoTheme === 'topo' ? 'active' : ''}
+                  onClick={() => onUpdateSettings({ demoTheme: 'topo' })}
+                >
+                  ◈ Twilight Topo
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="drawer-section">
+            <span className="section-label mono">TERRAIN &amp; OVERLAY</span>
+            <div className="control-group">
+              <div className="control-label-row">
+                <span>Ridge Stroke Opacity</span>
+                <span className="control-value">
+                  {Math.round(settings.ridgeOpacity * 100)}%
+                </span>
+              </div>
+              <input
+                id="input-ridge-opacity"
+                type="range"
+                min={0.1}
+                max={1}
+                step={0.05}
+                value={settings.ridgeOpacity}
+                onChange={(e) =>
+                  onUpdateSettings({ ridgeOpacity: Number(e.target.value) })
+                }
+              />
+            </div>
+
+            <div className="control-group">
+              <div className="control-label-row">
+                <span>Peak Horizon Range</span>
+                <span className="control-value">{settings.maxDistanceKm} km</span>
+              </div>
+              <input
+                id="input-max-distance"
+                type="range"
+                min={30}
+                max={150}
+                step={10}
+                value={settings.maxDistanceKm}
+                onChange={(e) =>
+                  onUpdateSettings({ maxDistanceKm: Number(e.target.value) })
+                }
+              />
+            </div>
+
+            <div className="control-group">
+              <div className="control-label-row">
+                <span>Observer Height Offset</span>
+                <span className="control-value">
+                  {settings.elevOffsetM >= 0
+                    ? `+${settings.elevOffsetM} m`
+                    : `${settings.elevOffsetM} m`}
+                </span>
+              </div>
+              <input
+                id="input-elev-offset"
+                type="range"
+                min={-50}
+                max={200}
+                step={5}
+                value={settings.elevOffsetM}
+                onChange={(e) =>
+                  onUpdateSettings({ elevOffsetM: Number(e.target.value) })
+                }
+              />
             </div>
           </div>
 
-          <div className="control-group">
-            <span className="stat-label">Units</span>
-            <div className="segmented">
+          <div className="drawer-section">
+            <span className="section-label mono">LABELS &amp; TELEMETRY</span>
+            <div className="toggle-row">
+              <span>Show Hidden Peaks (behind ridges)</span>
               <button
+                id="toggle-occluded"
                 type="button"
-                className={settings.units === 'metric' ? 'active' : ''}
-                onClick={() => onUpdateSettings({ units: 'metric' })}
-              >
-                Metric (m / km)
-              </button>
+                role="switch"
+                aria-checked={settings.showOccluded}
+                className={`switch-btn ${settings.showOccluded ? 'on' : ''}`}
+                onClick={() =>
+                  onUpdateSettings({ showOccluded: !settings.showOccluded })
+                }
+              />
+            </div>
+
+            <div className="toggle-row">
+              <span>Sun / Moon Calibration Marker</span>
               <button
+                id="toggle-astro"
                 type="button"
-                className={settings.units === 'imperial' ? 'active' : ''}
-                onClick={() => onUpdateSettings({ units: 'imperial' })}
-              >
-                Imperial (ft / mi)
-              </button>
+                role="switch"
+                aria-checked={settings.showAstro}
+                className={`switch-btn ${settings.showAstro ? 'on' : ''}`}
+                onClick={() =>
+                  onUpdateSettings({ showAstro: !settings.showAstro })
+                }
+              />
+            </div>
+
+            <div className="control-group">
+              <span className="stat-label">Label Density</span>
+              <div className="segmented three">
+                {(['minimal', 'balanced', 'detailed'] as const).map((density) => (
+                  <button
+                    key={density}
+                    id={`btn-density-${density}`}
+                    type="button"
+                    className={settings.labelDensity === density ? 'active' : ''}
+                    onClick={() => onUpdateSettings({ labelDensity: density })}
+                  >
+                    {density === 'minimal'
+                      ? 'Minimal'
+                      : density === 'balanced'
+                        ? 'Balanced'
+                        : 'Detailed'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="control-group">
+              <span className="stat-label">Units</span>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={settings.units === 'metric' ? 'active' : ''}
+                  onClick={() => onUpdateSettings({ units: 'metric' })}
+                >
+                  Metric (m / km)
+                </button>
+                <button
+                  type="button"
+                  className={settings.units === 'imperial' ? 'active' : ''}
+                  onClick={() => onUpdateSettings({ units: 'imperial' })}
+                >
+                  Imperial (ft / mi)
+                </button>
+              </div>
             </div>
           </div>
 
-          <div className="control-group">
+          <div className="drawer-section">
             <div className="control-label-row">
-              <span className="stat-label">Test / Demo Viewpoints</span>
+              <span className="section-label mono">VIEWPOINTS</span>
               {mode === 'demo' && (
                 <button
                   type="button"
@@ -246,7 +326,7 @@ export function CalibrationHUD({
                     setPanel('none');
                   }}
                 >
-                  Use Live GPS
+                  Switch to Live AR ↗
                 </button>
               )}
             </div>
@@ -264,58 +344,73 @@ export function CalibrationHUD({
                     setPanel('none');
                   }}
                 >
-                  <span>{preset.name}</span>
+                  <span className="preset-name">{preset.name}</span>
                   <span className="preset-region">{preset.region}</span>
                 </button>
               ))}
             </div>
-          </div>
 
-          <form className="coord-form" onSubmit={handleCoordSubmit}>
-            <input
-              aria-label="Latitude"
-              className="coord-input"
-              placeholder="Lat"
-              value={latInput}
-              onChange={(e) => setLatInput(e.target.value)}
-            />
-            <input
-              aria-label="Longitude"
-              className="coord-input"
-              placeholder="Lon"
-              value={lonInput}
-              onChange={(e) => setLonInput(e.target.value)}
-            />
-            <button type="submit" className="coord-apply-btn">
-              Go
-            </button>
-          </form>
+            <form className="coord-form" onSubmit={handleCoordSubmit}>
+              <input
+                aria-label="Latitude"
+                className="coord-input"
+                placeholder="Lat"
+                value={latInput}
+                onChange={(e) => setLatInput(e.target.value)}
+              />
+              <input
+                aria-label="Longitude"
+                className="coord-input"
+                placeholder="Lon"
+                value={lonInput}
+                onChange={(e) => setLonInput(e.target.value)}
+              />
+              <button type="submit" className="coord-apply-btn">
+                GO
+              </button>
+            </form>
+          </div>
         </div>
       )}
 
       {showDragHint && panel === 'none' && (
         <div className="drag-hint">
           {mode === 'ar'
-            ? 'Drag silhouette to align · Pinch to zoom'
+            ? 'Drag silhouette to align · Pinch to calibrate FOV'
             : 'Drag to pan · Pinch or scroll for FOV'}
         </div>
       )}
 
       <nav className="hud-dock" aria-label="AR calibration controls">
-        {FOV_PRESETS.map((p) => {
-          const isActive = Math.abs(vFovDeg - p.fov) < 3;
-          return (
-            <button
-              key={p.label}
-              type="button"
-              className={`dock-btn mono ${isActive ? 'active' : ''}`}
-              onClick={() => onChangeFov(p.fov)}
-              aria-label={`Set lens zoom ${p.label}`}
-            >
-              {p.label}
-            </button>
-          );
-        })}
+        {mode === 'demo'
+          ? DEMO_FOV_PRESETS.map((p) => {
+              const isActive = Math.abs(vFovDeg - p.fov) < 3;
+              return (
+                <button
+                  key={p.label}
+                  type="button"
+                  className={`dock-btn mono ${isActive ? 'active' : ''}`}
+                  onClick={() => onChangeFov(p.fov)}
+                  aria-label={`Set lens zoom ${p.label}`}
+                >
+                  {p.label}
+                </button>
+              );
+            })
+          : AR_ZOOM_PRESETS.filter((p) => p.zoom >= minZoom - 0.05).map((p) => {
+              const isActive = Math.abs(zoomLevel - p.zoom) < 0.12;
+              return (
+                <button
+                  key={p.label}
+                  type="button"
+                  className={`dock-btn mono ${isActive ? 'active' : ''}`}
+                  onClick={() => onSelectZoomPreset(p.zoom)}
+                  aria-label={`Set camera zoom ${p.label}`}
+                >
+                  {p.label}
+                </button>
+              );
+            })}
 
         <button
           id="btn-fov-toggle"
@@ -329,39 +424,67 @@ export function CalibrationHUD({
 
         <span className="dock-divider" aria-hidden="true" />
 
-        {mode === 'ar' && (
+        {mode === 'demo' && (
           <button
-            id="btn-compass-lock"
+            id="btn-demo-theme"
             type="button"
-            className={`dock-btn ${compassLocked ? 'active' : ''}`}
-            onClick={onToggleCompassLock}
-            aria-label={compassLocked ? 'Unlock compass' : 'Lock compass heading'}
+            className={`dock-btn ${settings.demoTheme === 'topo' ? 'active-soft' : ''}`}
+            onClick={toggleDemoTheme}
+            aria-label={`Switch Demo theme (current: ${settings.demoTheme})`}
+            title="Toggle Alpine Daylight / Twilight Topo theme"
           >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              {compassLocked ? (
-                <>
-                  <rect x="3" y="11" width="18" height="11" rx="2" />
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                </>
-              ) : (
-                <>
-                  <rect x="3" y="11" width="18" height="11" rx="2" />
-                  <path d="M7 11V7a5 5 0 0 1 9.9-1" />
-                </>
-              )}
-            </svg>
-            <span>{compassLocked ? 'Locked' : 'Lock'}</span>
+            <span>{settings.demoTheme === 'alpine' ? '☀' : '◈'}</span>
+            <span>{settings.demoTheme === 'alpine' ? 'Alpine' : 'Topo'}</span>
           </button>
+        )}
+
+        {mode === 'ar' && (
+          <>
+            <button
+              id="btn-auto-calibrate"
+              type="button"
+              className="dock-btn"
+              onClick={onAutoCalibrate}
+              aria-label="Auto-calibrate compass and camera FOV"
+              title="Re-anchor compass and auto-match camera FOV"
+            >
+              <span>◎</span>
+              <span>Auto</span>
+            </button>
+
+            <button
+              id="btn-compass-lock"
+              type="button"
+              className={`dock-btn ${compassLocked ? 'active' : ''}`}
+              onClick={onToggleCompassLock}
+              aria-label={compassLocked ? 'Unlock compass' : 'Lock compass heading'}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                {compassLocked ? (
+                  <>
+                    <rect x="3" y="11" width="18" height="11" rx="2" />
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                  </>
+                ) : (
+                  <>
+                    <rect x="3" y="11" width="18" height="11" rx="2" />
+                    <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+                  </>
+                )}
+              </svg>
+              <span>{compassLocked ? 'Locked' : 'Lock'}</span>
+            </button>
+          </>
         )}
 
         {hasAlignmentOffset && mode === 'ar' && (
@@ -372,7 +495,12 @@ export function CalibrationHUD({
             onClick={onResetAlignment}
             aria-label="Reset manual alignment offset"
           >
-            {dragYawDeg >= 0 ? `+${Math.round(dragYawDeg)}°` : `${Math.round(dragYawDeg)}°`} ↺
+            {Math.abs(dragYawDeg) >= 1
+              ? dragYawDeg >= 0
+                ? `+${Math.round(dragYawDeg)}°`
+                : `${Math.round(dragYawDeg)}°`
+              : 'Align'}{' '}
+            ↺
           </button>
         )}
 

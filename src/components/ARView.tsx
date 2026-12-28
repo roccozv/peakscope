@@ -1,3 +1,4 @@
+import type { Quaternion } from 'three';
 import {
   useCallback,
   useEffect,
@@ -7,6 +8,11 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
+import {
+  computeEffectiveVerticalFovDeg,
+  DEFAULT_BASE_LONG_EDGE_FOV_DEG,
+  inferBaseLongEdgeFovDeg,
+} from '../core/cameraFov';
 import { clamp, haversineDistanceM, normalizeAngle360 } from '../core/geo';
 import {
   DEMO_PRESETS,
@@ -24,7 +30,11 @@ import { getAstroMarkers } from '../sensors/sunMoon';
 import TerrainWorker from '../workers/terrain.worker?worker';
 import { CalibrationHUD } from './CalibrationHUD';
 import { CompassTape } from './CompassTape';
-import { PeakOverlay, type ProjectedAstro } from './PeakOverlay';
+import {
+  PeakOverlay,
+  type PeakOverlayHandle,
+  type ProjectedAstro,
+} from './PeakOverlay';
 import { PeakSheet } from './PeakSheet';
 
 interface ARViewProps {
@@ -35,6 +45,14 @@ interface ARViewProps {
   onUpdateSettings: (partial: Partial<AppSettings>) => void;
   onBack: () => void;
   onRequestLiveAR: () => void;
+}
+
+interface MediaTrackCapabilitiesWithZoom extends MediaTrackCapabilities {
+  zoom?: { min: number; max: number; step?: number };
+}
+
+interface MediaTrackSettingsWithZoom extends MediaTrackSettings {
+  zoom?: number;
 }
 
 export function ARView({
@@ -48,6 +66,7 @@ export function ARView({
 }: ARViewProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const peakOverlayRef = useRef<PeakOverlayHandle | null>(null);
   const rendererRef = useRef<SilhouetteRenderer | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const trackerRef = useRef<OrientationTracker>(new OrientationTracker());
@@ -58,15 +77,21 @@ export function ARView({
   const locationRef = useRef<ObserverLocation>(initialLocation);
   const selectedPeakIdRef = useRef<number | null>(null);
 
-  // Camera state refs for smooth 60fps loop without triggering React re-renders per frame
+  // Camera state refs for smooth 60-120fps loop without triggering React re-renders per frame
   const demoYawRef = useRef(initialLocation.defaultYawDeg ?? 82);
   const demoPitchRef = useRef(initialLocation.defaultPitchDeg ?? 5);
-  const vFovRef = useRef(60);
+  const vFovRef = useRef(mode === 'ar' ? DEFAULT_BASE_LONG_EDGE_FOV_DEG : 58);
+  const zoomRef = useRef(1);
+  const hardwareZoomRef = useRef<{ min: number; max: number } | null>(null);
+  const videoDimsRef = useRef<{ w: number; h: number }>({ w: 1080, h: 1920 });
   const isDraggingRef = useRef(false);
   const dragVeilRef = useRef(0);
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const lastPinchDistRef = useRef<number | null>(null);
   const lastLoadedCoordsRef = useRef<{ lat: number; lon: number } | null>(null);
+  const lastLabelKeyRef = useRef<string>('');
+  const lastAstroKeyRef = useRef<string>('');
+  const fovSaveTimerRef = useRef<number | null>(null);
 
   const [location, setLocation] = useState<ObserverLocation>(initialLocation);
   const [activePresetId, setActivePresetId] = useState<string | null>(() => {
@@ -83,16 +108,23 @@ export function ARView({
   const [visibleCount, setVisibleCount] = useState(0);
   const [statusState, setStatusState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [statusText, setStatusText] = useState('Initializing...');
-  const [vFovDeg, setVFovDeg] = useState(60);
+  const [vFovDeg, setVFovDeg] = useState(
+    mode === 'ar' ? DEFAULT_BASE_LONG_EDGE_FOV_DEG : 58,
+  );
+  const [zoomLevel, setZoomLevel] = useState(1);
+  const [digitalVideoScale, setDigitalVideoScale] = useState(1);
+  const [minZoom, setMinZoom] = useState(1);
   const [compassLocked, setCompassLocked] = useState(false);
   const [selectedPeakId, setSelectedPeakId] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [showDragHint, setShowDragHint] = useState(true);
+  const [calibrationToast, setCalibrationToast] = useState<string | null>(null);
 
   const [hudPose, setHudPose] = useState({
     yawDeg: initialLocation.defaultYawDeg ?? 82,
     pitchDeg: initialLocation.defaultPitchDeg ?? 5,
     dragYawDeg: 0,
+    dragPitchDeg: 0,
   });
   const [projectedLabels, setProjectedLabels] = useState<ProjectedPeakLabel[]>([]);
   const [projectedAstro, setProjectedAstro] = useState<ProjectedAstro[]>([]);
@@ -126,18 +158,182 @@ export function ARView({
     trackerRef.current.compassLocked = compassLocked;
   }, [compassLocked]);
 
-  // Attach live camera stream to rear video element
+  useEffect(() => {
+    if (!calibrationToast) return;
+    const t = window.setTimeout(() => setCalibrationToast(null), 2400);
+    return () => window.clearTimeout(t);
+  }, [calibrationToast]);
+
+  useEffect(() => {
+    return () => {
+      if (fovSaveTimerRef.current !== null) {
+        window.clearTimeout(fovSaveTimerRef.current);
+      }
+    };
+  }, []);
+
+  /** Computes effective vertical FOV from base camera sensor FOV, video dims, viewport crop & zoom. */
+  const recomputeAutoFov = useCallback(
+    (overrideBaseFov?: number | null, overrideZoom?: number) => {
+      if (modeRef.current !== 'ar') return;
+      const baseFov =
+        overrideBaseFov !== undefined
+          ? (overrideBaseFov ?? DEFAULT_BASE_LONG_EDGE_FOV_DEG)
+          : (settingsRef.current.calibratedBaseFovDeg ??
+            DEFAULT_BASE_LONG_EDGE_FOV_DEG);
+      const z = overrideZoom ?? zoomRef.current;
+      const { w: vw, h: vh } = videoDimsRef.current;
+      const eff = computeEffectiveVerticalFovDeg({
+        baseLongEdgeFovDeg: baseFov,
+        videoWidth: vw,
+        videoHeight: vh,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        zoom: z,
+      });
+      vFovRef.current = eff;
+      setVFovDeg(eff);
+    },
+    [],
+  );
+
+  /** Persists a manually fine-tuned FOV as the device's base 1× long-edge FOV (debounced). */
+  const persistManualFov = useCallback(
+    (nextEffectiveVFov: number) => {
+      if (modeRef.current !== 'ar') return;
+      const { w: vw, h: vh } = videoDimsRef.current;
+      const inferredBase = inferBaseLongEdgeFovDeg(
+        nextEffectiveVFov,
+        vw,
+        vh,
+        window.innerWidth,
+        window.innerHeight,
+        zoomRef.current,
+      );
+      if (fovSaveTimerRef.current !== null) {
+        window.clearTimeout(fovSaveTimerRef.current);
+      }
+      fovSaveTimerRef.current = window.setTimeout(() => {
+        onUpdateSettings({
+          calibratedBaseFovDeg: Math.round(inferredBase * 10) / 10,
+        });
+      }, 280);
+    },
+    [onUpdateSettings],
+  );
+
+  /** Applies zoom in lockstep across both the real camera video and virtual WebGL FOV. */
+  const applyARZoom = useCallback(
+    async (targetZoom: number) => {
+      const hw = hardwareZoomRef.current;
+      const track = cameraStream?.getVideoTracks()?.[0];
+
+      if (hw && track && targetZoom >= hw.min && targetZoom <= hw.max) {
+        try {
+          await track.applyConstraints({
+            advanced: [{ zoom: targetZoom } as MediaTrackConstraintSet],
+          });
+          zoomRef.current = targetZoom;
+          setZoomLevel(targetZoom);
+          setDigitalVideoScale(1);
+          recomputeAutoFov(undefined, targetZoom);
+          return;
+        } catch {
+          // Fall through to digital scale fallback below
+        }
+      }
+
+      // Digital fallback for >=1× zoom so camera video and WebGL overlay NEVER desync
+      const clampedZoom = Math.max(1, targetZoom);
+      zoomRef.current = clampedZoom;
+      setZoomLevel(clampedZoom);
+      setDigitalVideoScale(clampedZoom);
+      recomputeAutoFov(undefined, clampedZoom);
+    },
+    [cameraStream, recomputeAutoFov],
+  );
+
+  /** 1-tap Auto-Calibrate: resets camera zoom to 1×, auto-computes FOV, and re-anchors compass. */
+  const handleAutoCalibrate = useCallback(() => {
+    trackerRef.current.reanchorCompass();
+    onUpdateSettings({ calibratedBaseFovDeg: null });
+    void applyARZoom(1).then(() => {
+      recomputeAutoFov(null, 1);
+      setCalibrationToast('Auto-calibrated compass & camera FOV');
+    });
+  }, [applyARZoom, onUpdateSettings, recomputeAutoFov]);
+
+  // Attach live camera stream to rear video element & inspect real video/zoom capabilities
   useEffect(() => {
     const video = videoRef.current;
     if (!video || mode !== 'ar' || !cameraStream) return;
     video.srcObject = cameraStream;
+
+    const track = cameraStream.getVideoTracks()?.[0];
+    if (track) {
+      try {
+        const caps = track.getCapabilities?.() as
+          | MediaTrackCapabilitiesWithZoom
+          | undefined;
+        if (
+          caps?.zoom &&
+          typeof caps.zoom.min === 'number' &&
+          typeof caps.zoom.max === 'number'
+        ) {
+          hardwareZoomRef.current = { min: caps.zoom.min, max: caps.zoom.max };
+          setMinZoom(caps.zoom.min <= 0.65 ? 0.5 : 1);
+        } else {
+          hardwareZoomRef.current = null;
+          setMinZoom(1);
+        }
+
+        const trackSettings = track.getSettings?.() as
+          | MediaTrackSettingsWithZoom
+          | undefined;
+        if (
+          trackSettings?.width &&
+          trackSettings?.height &&
+          trackSettings.width > 0 &&
+          trackSettings.height > 0
+        ) {
+          videoDimsRef.current = {
+            w: trackSettings.width,
+            h: trackSettings.height,
+          };
+        }
+        if (typeof trackSettings?.zoom === 'number' && trackSettings.zoom > 0) {
+          zoomRef.current = trackSettings.zoom;
+          setZoomLevel(trackSettings.zoom);
+        } else {
+          zoomRef.current = 1;
+          setZoomLevel(1);
+        }
+      } catch {
+        hardwareZoomRef.current = null;
+        setMinZoom(1);
+      }
+    }
+
+    const syncVideoDims = () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        videoDimsRef.current = { w: video.videoWidth, h: video.videoHeight };
+        recomputeAutoFov();
+      }
+    };
+
+    video.addEventListener('loadedmetadata', syncVideoDims);
+    video.addEventListener('resize', syncVideoDims);
     video.play().catch(() => {
       // Autoplay handled silently on browsers allowing playsInline muted
     });
+    recomputeAutoFov();
+
     return () => {
+      video.removeEventListener('loadedmetadata', syncVideoDims);
+      video.removeEventListener('resize', syncVideoDims);
       video.srcObject = null;
     };
-  }, [cameraStream, mode]);
+  }, [cameraStream, mode, recomputeAutoFov]);
 
   // Trigger terrain + peak fetch in Web Worker
   const dispatchLoadLocation = useCallback(
@@ -145,7 +341,11 @@ export function ARView({
       const worker = workerRef.current;
       if (!worker) return;
       const last = lastLoadedCoordsRef.current;
-      if (!force && last && haversineDistanceM(last.lat, last.lon, loc.lat, loc.lon) < 120) {
+      if (
+        !force &&
+        last &&
+        haversineDistanceM(last.lat, last.lon, loc.lat, loc.lon) < 120
+      ) {
         return;
       }
       lastLoadedCoordsRef.current = { lat: loc.lat, lon: loc.lon };
@@ -205,20 +405,19 @@ export function ARView({
         }
       } else if (msg.type === 'TERRAIN_READY') {
         terrainStage = msg.stage;
-        rendererRef.current?.setTerrainMesh(msg.mesh);
+        rendererRef.current?.setTerrainMesh(msg.mesh, locationRef.current.lat);
         setObserverElevM(msg.observerElevM);
         if (peaksDone) {
           setStatusState('ready');
           setStatusText('Ready');
         } else {
           setStatusState('loading');
-          setStatusText(
-            msg.stage === 'coarse' ? 'Loading peaks...' : 'Loading peaks...',
-          );
+          setStatusText('Loading peaks...');
         }
       } else if (msg.type === 'PEAKS_READY') {
         peaksDone = true;
         peaksRef.current = msg.peaks;
+        lastLabelKeyRef.current = '';
         setAllPeaks(msg.peaks);
         setVisibleCount(msg.peaks.filter((p) => p.visible).length);
 
@@ -301,7 +500,7 @@ export function ARView({
     return () => tracker.stop();
   }, [mode]);
 
-  // Three.js WebGL renderer & 60 fps render loop
+  // Three.js WebGL renderer & synchronized 60-120fps render + label-sync loop
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -311,9 +510,13 @@ export function ARView({
 
     const handleResize = () => {
       renderer.resize(window.innerWidth, window.innerHeight);
+      if (modeRef.current === 'ar') {
+        recomputeAutoFov();
+      }
     };
     handleResize();
     window.addEventListener('resize', handleResize);
+    window.screen?.orientation?.addEventListener?.('change', handleResize);
 
     let rafId = 0;
     let lastHudUpdate = 0;
@@ -332,19 +535,31 @@ export function ARView({
       let yawDeg = demoYawRef.current;
       let pitchDeg = demoPitchRef.current;
       let rollDeg = 0;
+      let arQuat: Quaternion | undefined;
 
       if (isAR) {
-        const sample = tracker.sample();
+        const sample = tracker.sample(now);
         yawDeg = sample.yawDeg;
         pitchDeg = sample.pitchDeg;
         rollDeg = sample.rollDeg;
+        arQuat = sample.quaternion;
       }
 
-      // Smoothly animate slight veil when dragging AR overlay to align skyline
+      // Smoothly animate slight veil + 0° horizon guide when dragging AR overlay
       const veilTarget = isAR && isDraggingRef.current ? 1 : 0;
-      dragVeilRef.current += (veilTarget - dragVeilRef.current) * 0.2;
+      dragVeilRef.current += (veilTarget - dragVeilRef.current) * 0.22;
+
+      if (now - lastAstroCompute > 15_000) {
+        lastAstroCompute = now;
+        cachedAstro = getAstroMarkers(
+          locationRef.current.lat,
+          locationRef.current.lon,
+        );
+      }
+      const sunMarker = cachedAstro.find((m) => m.kind === 'sun') ?? null;
 
       renderer.updateCamera({
+        quaternion: arQuat,
         yawDeg,
         pitchDeg,
         rollDeg,
@@ -353,55 +568,72 @@ export function ARView({
       renderer.setStyle({
         ridgeOpacity: settingsRef.current.ridgeOpacity,
         demoBackdrop: !isAR,
+        demoTheme: settingsRef.current.demoTheme,
         dragVeil: dragVeilRef.current,
+        sunDir: sunMarker,
       });
       renderer.render();
 
-      // Update React HUD/labels at ~30 Hz (smooth while minimizing GC overhead)
-      if (now - lastHudUpdate > 32) {
-        lastHudUpdate = now;
+      // Project & sync peak labels on EVERY WebGL frame (zero frame lag vs ridges!)
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const layout = layoutPeakLabels(
+        peaksRef.current,
+        (x, y, z) => renderer.projectPoint(x, y, z),
+        {
+          width: w,
+          height: h,
+          maxDistanceKm: settingsRef.current.maxDistanceKm,
+          showOccluded: settingsRef.current.showOccluded,
+          labelDensity: settingsRef.current.labelDensity,
+          units: settingsRef.current.units,
+          selectedPeakId: selectedPeakIdRef.current,
+        },
+      );
 
-        const w = window.innerWidth;
-        const h = window.innerHeight;
-        const layout = layoutPeakLabels(
-          peaksRef.current,
-          (x, y, z) => renderer.projectPoint(x, y, z),
-          {
-            width: w,
-            height: h,
-            maxDistanceKm: settingsRef.current.maxDistanceKm,
-            showOccluded: settingsRef.current.showOccluded,
-            labelDensity: settingsRef.current.labelDensity,
-            units: settingsRef.current.units,
-            selectedPeakId: selectedPeakIdRef.current,
-          },
-        );
-        setProjectedLabels(layout);
-
-        if (settingsRef.current.showAstro) {
-          if (now - lastAstroCompute > 15_000) {
-            lastAstroCompute = now;
-            cachedAstro = getAstroMarkers(
-              locationRef.current.lat,
-              locationRef.current.lon,
-            );
+      const projAstro: ProjectedAstro[] = [];
+      if (settingsRef.current.showAstro) {
+        for (const marker of cachedAstro) {
+          const p = renderer.projectPoint(marker.x, marker.y, marker.z);
+          if (
+            p.inFront &&
+            p.x > 20 &&
+            p.x < w - 20 &&
+            p.y > 70 &&
+            p.y < h - 80
+          ) {
+            projAstro.push({ marker, x: p.x, y: p.y });
           }
-          const projAstro: ProjectedAstro[] = [];
-          for (const marker of cachedAstro) {
-            const p = renderer.projectPoint(marker.x, marker.y, marker.z);
-            if (p.inFront && p.x > 20 && p.x < w - 20 && p.y > 70 && p.y < h - 80) {
-              projAstro.push({ marker, x: p.x, y: p.y });
-            }
-          }
-          setProjectedAstro(projAstro);
-        } else {
-          setProjectedAstro([]);
         }
+      }
 
+      // Imperatively sync DOM transforms & SVG stems/dots immediately on this frame
+      peakOverlayRef.current?.syncPositions(layout, projAstro);
+
+      // Only trigger React state updates for PeakOverlay when the visible set or tier changes
+      const labelKey = layout
+        .map((l) => `${l.peak.id}:${l.tier}:${l.peak.visible ? 1 : 0}`)
+        .join(',');
+      if (labelKey !== lastLabelKeyRef.current) {
+        lastLabelKeyRef.current = labelKey;
+        setProjectedLabels(layout);
+      }
+      const astroKey = projAstro
+        .map((a) => `${a.marker.kind}:${Math.round(a.marker.azimuthDeg)}`)
+        .join(',');
+      if (astroKey !== lastAstroKeyRef.current) {
+        lastAstroKeyRef.current = astroKey;
+        setProjectedAstro(projAstro);
+      }
+
+      // Throttle compass tape & telemetry text updates to ~25 Hz
+      if (now - lastHudUpdate > 40) {
+        lastHudUpdate = now;
         setHudPose({
           yawDeg,
           pitchDeg,
           dragYawDeg: tracker.dragYawDeg,
+          dragPitchDeg: tracker.dragPitchDeg,
         });
       }
     };
@@ -411,10 +643,11 @@ export function ARView({
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', handleResize);
+      window.screen?.orientation?.removeEventListener?.('change', handleResize);
       renderer.dispose();
       rendererRef.current = null;
     };
-  }, []);
+  }, [recomputeAutoFov]);
 
   // Auto-fade drag hint after 4.5s or immediately on first interaction
   useEffect(() => {
@@ -426,7 +659,7 @@ export function ARView({
     setShowDragHint(false);
   }, []);
 
-  // Pointer drag (pan/align) and 2-finger pinch (FOV)
+  // Pointer drag (pan/align) and 2-finger pinch (FOV calibration)
   const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -453,9 +686,10 @@ export function ARView({
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       if (lastPinchDistRef.current && dist > 10) {
         const ratio = lastPinchDistRef.current / dist;
-        const nextFov = clamp(vFovRef.current * ratio, 20, 95);
+        const nextFov = clamp(vFovRef.current * ratio, 18, 95);
         vFovRef.current = nextFov;
         setVFovDeg(nextFov);
+        persistManualFov(nextFov);
       }
       lastPinchDistRef.current = dist;
       return;
@@ -495,9 +729,10 @@ export function ARView({
   };
 
   const handleWheel = (e: ReactWheelEvent<HTMLCanvasElement>) => {
-    const nextFov = clamp(vFovRef.current + e.deltaY * 0.04, 20, 95);
+    const nextFov = clamp(vFovRef.current + e.deltaY * 0.04, 18, 95);
     vFovRef.current = nextFov;
     setVFovDeg(nextFov);
+    persistManualFov(nextFov);
   };
 
   const handleSelectPreset = (preset: DemoPreset) => {
@@ -533,12 +768,20 @@ export function ARView({
     [allPeaks, selectedPeakId],
   );
 
+  const hasAlignmentOffset =
+    Math.abs(hudPose.dragYawDeg) >= 1 || Math.abs(hudPose.dragPitchDeg) >= 1;
+
   return (
     <main className="ar-viewport">
       {mode === 'ar' && (
         <video
           ref={videoRef}
           className="ar-video"
+          style={
+            digitalVideoScale > 1.01
+              ? { transform: `scale(${digitalVideoScale})` }
+              : undefined
+          }
           autoPlay
           playsInline
           muted
@@ -567,6 +810,7 @@ export function ARView({
       </svg>
 
       <PeakOverlay
+        ref={peakOverlayRef}
         labels={projectedLabels}
         astroMarkers={projectedAstro}
         selectedPeakId={selectedPeakId}
@@ -591,6 +835,12 @@ export function ARView({
         onBack={onBack}
       />
 
+      {calibrationToast && (
+        <div className="calibration-toast" role="status" aria-live="polite">
+          {calibrationToast}
+        </div>
+      )}
+
       {selectedPeak && (
         <PeakSheet
           peak={selectedPeak}
@@ -602,15 +852,23 @@ export function ARView({
       <CalibrationHUD
         mode={mode}
         vFovDeg={vFovDeg}
+        zoomLevel={zoomLevel}
+        minZoom={minZoom}
         compassLocked={compassLocked}
-        hasAlignmentOffset={Math.abs(hudPose.dragYawDeg) >= 1}
+        hasAlignmentOffset={hasAlignmentOffset}
         dragYawDeg={hudPose.dragYawDeg}
+        isFovCustomSaved={settings.calibratedBaseFovDeg !== null}
         settings={settings}
         activePresetId={activePresetId}
         onChangeFov={(fov) => {
           vFovRef.current = fov;
           setVFovDeg(fov);
+          persistManualFov(fov);
         }}
+        onSelectZoomPreset={(z) => {
+          void applyARZoom(z);
+        }}
+        onAutoCalibrate={handleAutoCalibrate}
         onToggleCompassLock={() => setCompassLocked((prev) => !prev)}
         onResetAlignment={() => trackerRef.current.resetCalibration()}
         onUpdateSettings={onUpdateSettings}

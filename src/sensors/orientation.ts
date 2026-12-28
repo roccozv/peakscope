@@ -9,12 +9,16 @@ import {
 } from '../core/geo';
 
 export interface OrientationSample {
+  /** Final world-aligned camera quaternion in Three.js ENU (+X East, +Y Up, -Z North) */
+  quaternion: THREE.Quaternion;
   yawDeg: number;
   pitchDeg: number;
   rollDeg: number;
   declinationDeg: number;
   compassHeadingDeg: number | null;
   hasAbsolute: boolean;
+  /** Whether gyro+accel relative stream is driving smooth motion */
+  usingGyroHold: boolean;
   source: 'absolute' | 'compass' | 'relative' | 'none';
 }
 
@@ -30,11 +34,12 @@ interface DeviceOrientationEventConstructorExtended {
 }
 
 const Q_MINUS_90_X = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2);
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 
 /**
  * Computes W3C DeviceOrientation quaternion in PeakScope's Three.js ENU frame
- * (+X East, +Y Up, -Z North) and extracts true-frame yaw, pitch, and roll.
+ * (+X East, +Y Up, -Z North) representing the rear camera's orientation.
  */
 export function computeDeviceOrientationQuaternion(
   alphaDeg: number,
@@ -60,6 +65,10 @@ export function computeDeviceOrientationQuaternion(
   return q;
 }
 
+/**
+ * Extracts yaw (0..360° clockwise from True North), pitch (-90..90° up positive),
+ * and camera roll (matching Three.js YXZ `camera.rotation.z` sign convention).
+ */
 export function extractYawPitchRoll(q: THREE.Quaternion): {
   yawDeg: number;
   pitchDeg: number;
@@ -69,20 +78,51 @@ export function extractYawPitchRoll(q: THREE.Quaternion): {
   const yawDeg = normalizeAngle360(radToDeg(Math.atan2(fwd.x, -fwd.z)));
   const pitchDeg = radToDeg(Math.asin(clamp(fwd.y, -1, 1)));
 
-  // Extract camera roll around forward viewing axis relative to world +Y up
   const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
-  const worldUp = new THREE.Vector3(0, 1, 0);
-  const horizRight = new THREE.Vector3()
-    .crossVectors(fwd, worldUp)
-    .normalize();
+  const horizRight = new THREE.Vector3().crossVectors(fwd, WORLD_UP);
   let rollDeg = 0;
-  if (horizRight.lengthSq() > 0.001) {
+  if (horizRight.lengthSq() > 1e-5) {
     const camUp = new THREE.Vector3().crossVectors(right, fwd).normalize();
-    const sinRoll = right.y;
-    const cosRoll = camUp.y;
-    rollDeg = radToDeg(Math.atan2(sinRoll, cosRoll));
+    rollDeg = radToDeg(Math.atan2(right.y, camUp.y));
   }
   return { yawDeg, pitchDeg, rollDeg };
+}
+
+/**
+ * Applies world-space yaw offset (clockwise from North, degrees) and horizontal-axis
+ * pitch offset (up positive, degrees) directly to a camera quaternion without
+ * introducing roll distortion or Euler round-trip bugs.
+ */
+export function applyCalibrationOffsetsToQuaternion(
+  baseQuat: THREE.Quaternion,
+  yawOffsetDeg: number,
+  pitchOffsetDeg: number,
+  out = new THREE.Quaternion(),
+): THREE.Quaternion {
+  out.copy(baseQuat);
+
+  if (Math.abs(yawOffsetDeg) > 1e-5) {
+    const qYaw = new THREE.Quaternion().setFromAxisAngle(
+      WORLD_UP,
+      degToRad(-yawOffsetDeg),
+    );
+    out.premultiply(qYaw);
+  }
+
+  if (Math.abs(pitchOffsetDeg) > 1e-5) {
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(out);
+    const horizRight = new THREE.Vector3().crossVectors(fwd, WORLD_UP);
+    if (horizRight.lengthSq() > 1e-5) {
+      horizRight.normalize();
+      const qPitch = new THREE.Quaternion().setFromAxisAngle(
+        horizRight,
+        degToRad(pitchOffsetDeg),
+      );
+      out.premultiply(qPitch);
+    }
+  }
+
+  return out.normalize();
 }
 
 /**
@@ -123,7 +163,10 @@ export async function requestSensorPermissions(): Promise<PermissionResult> {
 
 function getScreenOrientationDeg(): number {
   if (typeof window === 'undefined') return 0;
-  if (window.screen?.orientation && typeof window.screen.orientation.angle === 'number') {
+  if (
+    window.screen?.orientation &&
+    typeof window.screen.orientation.angle === 'number'
+  ) {
     return window.screen.orientation.angle;
   }
   const legacy = (window as unknown as { orientation?: number }).orientation;
@@ -131,30 +174,50 @@ function getScreenOrientationDeg(): number {
 }
 
 /**
- * Tracks mobile device orientation with WMM2025 declination, iOS compass anchoring,
- * SLERP jitter smoothing, Compass Lock (gyro-hold), and drag calibration offsets.
+ * Tracks mobile device orientation with:
+ * - True 3D quaternion output (eliminating inverted roll & gimbal artifacts)
+ * - Dual-stream fusion on Android Chrome: gyro+accel `deviceorientation` drives
+ *   silky-smooth motion while `deviceorientationabsolute` anchors True North
+ *   (so magnetometer noise never jerks the overlay, and Compass Lock is true gyro-hold)
+ * - Dynamic WMM2025 declination (always reflects latest GPS coordinates)
+ * - Upright & low-velocity gated compass anchoring (never latches while looking down
+ *   or actively panning)
+ * - Frame-rate-independent velocity-adaptive SLERP
  */
 export class OrientationTracker {
   private listening = false;
-  private hasReading = false;
+  private hasRelativeStream = false;
   private hasAbsoluteStream = false;
+  private hasReading = false;
+
+  /**
+   * Yaw offset mapping the primary relative quaternion's magnetic/arbitrary frame
+   * onto True North. (For absolute-only fallback, this holds 0 and declination is
+   * added dynamically.)
+   */
   private compassOffsetDeg = 0;
   private compassAnchored = false;
   private declinationDeg = 0;
   private lastCompassHeading: number | null = null;
   private source: OrientationSample['source'] = 'none';
 
+  private relQuat = new THREE.Quaternion();
+  private absQuat = new THREE.Quaternion();
   private targetQuat = new THREE.Quaternion();
   private smoothQuat = new THREE.Quaternion();
+  private finalQuat = new THREE.Quaternion();
+  private prevTargetQuat = new THREE.Quaternion();
+  private hasPrevTarget = false;
+  private lastEventMs = 0;
+  private lastSampleMs = 0;
+  private angularSpeedDegPerSec = 0;
   private hasSmooth = false;
   private screenAngleDeg = 0;
 
   private readonly onAbsolute = (e: Event) =>
-    this.handleEvent(e as DeviceOrientationEventExtended, true);
-  private readonly onRelative = (e: Event) => {
-    if (this.hasAbsoluteStream) return;
-    this.handleEvent(e as DeviceOrientationEventExtended, false);
-  };
+    this.handleAbsoluteEvent(e as DeviceOrientationEventExtended);
+  private readonly onRelative = (e: Event) =>
+    this.handleRelativeEvent(e as DeviceOrientationEventExtended);
   private readonly onScreenChange = () => {
     this.screenAngleDeg = getScreenOrientationDeg();
   };
@@ -164,7 +227,13 @@ export class OrientationTracker {
   dragPitchDeg = 0;
 
   updateLocation(lat: number, lon: number, elevM: number): void {
-    this.declinationDeg = getMagneticDeclinationDeg(lat, lon, elevM);
+    const nextDecl = getMagneticDeclinationDeg(lat, lon, elevM);
+    const deltaDecl = nextDecl - this.declinationDeg;
+    this.declinationDeg = nextDecl;
+    // Keep already-anchored relative stream synced with updated GPS declination
+    if (this.compassAnchored && this.hasRelativeStream) {
+      this.compassOffsetDeg += deltaDecl;
+    }
   }
 
   start(): void {
@@ -201,77 +270,226 @@ export class OrientationTracker {
     this.dragPitchDeg = 0;
   }
 
+  /**
+   * Re-anchors the gyro heading to the latest absolute/compass reading and clears
+   * manual drag offsets. Best triggered when holding the phone upright.
+   */
+  reanchorCompass(): void {
+    this.compassAnchored = false;
+    this.dragYawDeg = 0;
+    this.dragPitchDeg = 0;
+    if (this.hasAbsoluteStream && this.hasRelativeStream) {
+      this.syncRelativeToAbsolute(true);
+    }
+  }
+
   get active(): boolean {
     return this.hasReading;
   }
 
-  private handleEvent(
-    e: DeviceOrientationEventExtended,
-    isAbsoluteEvent: boolean,
-  ): void {
-    if (e.alpha === null || e.beta === null || e.gamma === null) return;
-    if (isAbsoluteEvent && e.absolute !== false) {
-      this.hasAbsoluteStream = true;
+  private updateMotionRate(q: THREE.Quaternion, nowMs: number): void {
+    if (this.hasPrevTarget && nowMs > this.lastEventMs) {
+      const dt = (nowMs - this.lastEventMs) / 1000;
+      if (dt > 0.002 && dt < 0.5) {
+        const angleDeg = radToDeg(this.prevTargetQuat.angleTo(q));
+        const instSpeed = angleDeg / dt;
+        this.angularSpeedDegPerSec =
+          this.angularSpeedDegPerSec * 0.7 + instSpeed * 0.3;
+      }
+    }
+    this.prevTargetQuat.copy(q);
+    this.hasPrevTarget = true;
+    this.lastEventMs = nowMs;
+  }
+
+  /**
+   * Anchors or gently nudges the smooth gyro-only `relQuat` yaw toward `absQuat`
+   * (True North = magnetic absolute + WMM declination), only when upright & steady.
+   */
+  private syncRelativeToAbsolute(forceAnchor = false): void {
+    const absYpr = extractYawPitchRoll(this.absQuat);
+    const relYpr = extractYawPitchRoll(this.relQuat);
+
+    const trueHeading = normalizeAngle360(absYpr.yawDeg + this.declinationDeg);
+    this.lastCompassHeading = trueHeading;
+
+    const upright =
+      Math.abs(relYpr.pitchDeg) < 55 && Math.abs(relYpr.rollDeg) < 55;
+    if (!upright && !forceAnchor) return;
+
+    const desiredOffset = shortestAngleDeltaDeg(trueHeading, relYpr.yawDeg);
+
+    if (!this.compassAnchored || forceAnchor) {
+      this.compassOffsetDeg = desiredOffset;
+      this.compassAnchored = true;
+      return;
     }
 
+    if (this.compassLocked) return;
+
+    // Only softly nudge compass drift when holding relatively steady so panning
+    // never triggers magnetometer rubber-banding.
+    if (this.angularSpeedDegPerSec < 18) {
+      const diff = shortestAngleDeltaDeg(desiredOffset, this.compassOffsetDeg);
+      // Reject huge sudden magnetic spikes (>40° jump while still)
+      if (Math.abs(diff) < 40) {
+        this.compassOffsetDeg += clamp(diff * 0.015, -0.35, 0.35);
+      }
+    }
+  }
+
+  /** Exposed for unit testing and internal event handling */
+  ingestAbsoluteOrientation(
+    alpha: number,
+    beta: number,
+    gamma: number,
+    screenOrientationDeg = this.screenAngleDeg,
+    nowMs = performance.now(),
+  ): void {
     const q = computeDeviceOrientationQuaternion(
+      alpha,
+      beta,
+      gamma,
+      screenOrientationDeg,
+    );
+    this.absQuat.copy(q);
+    this.hasAbsoluteStream = true;
+    this.source = 'absolute';
+
+    if (this.hasRelativeStream) {
+      // Android dual-stream: keep relative gyro as primary motion driver, use
+      // absolute solely to anchor True North heading.
+      this.syncRelativeToAbsolute(false);
+    } else {
+      // Absolute-only fallback (devices that don't emit non-absolute events)
+      this.targetQuat.copy(q);
+      this.updateMotionRate(q, nowMs);
+      const ypr = extractYawPitchRoll(q);
+      this.lastCompassHeading = normalizeAngle360(
+        ypr.yawDeg + this.declinationDeg,
+      );
+      this.hasReading = true;
+    }
+  }
+
+  /** Exposed for unit testing and internal event handling */
+  ingestRelativeOrientation(
+    alpha: number,
+    beta: number,
+    gamma: number,
+    opts?: {
+      screenOrientationDeg?: number;
+      webkitCompassHeading?: number;
+      webkitCompassAccuracy?: number;
+      absolute?: boolean;
+      nowMs?: number;
+    },
+  ): void {
+    const screenDeg = opts?.screenOrientationDeg ?? this.screenAngleDeg;
+    const nowMs = opts?.nowMs ?? performance.now();
+
+    // Some browsers fire `deviceorientation` with `absolute: true` when no separate
+    // relative gyro stream exists; treat that as absolute unless webkitCompassHeading exists.
+    const hasWebkitCompass =
+      typeof opts?.webkitCompassHeading === 'number' &&
+      Number.isFinite(opts.webkitCompassHeading);
+
+    if (opts?.absolute === true && !hasWebkitCompass) {
+      this.ingestAbsoluteOrientation(alpha, beta, gamma, screenDeg, nowMs);
+      return;
+    }
+
+    const q = computeDeviceOrientationQuaternion(alpha, beta, gamma, screenDeg);
+    const wasRelative = this.hasRelativeStream;
+    this.relQuat.copy(q);
+    this.hasRelativeStream = true;
+    this.targetQuat.copy(q);
+    if (!wasRelative) {
+      // Switching from uninitialized or absolute-only into relative gyro stream:
+      // snap smoothQuat immediately so changing reference frames never causes a spin.
+      this.smoothQuat.copy(q);
+      this.hasSmooth = true;
+      this.hasPrevTarget = false;
+    }
+    this.updateMotionRate(q, nowMs);
+    this.hasReading = true;
+
+    if (hasWebkitCompass) {
+      const acc = opts?.webkitCompassAccuracy;
+      const accuracyOk = acc === undefined || (acc >= 0 && acc <= 35);
+      const raw = extractYawPitchRoll(q);
+      const upright =
+        Math.abs(raw.pitchDeg) < 55 && Math.abs(raw.rollDeg) < 55;
+      const trueHeading = normalizeAngle360(
+        opts!.webkitCompassHeading! + this.declinationDeg,
+      );
+      this.lastCompassHeading = trueHeading;
+      this.source = 'compass';
+
+      if (accuracyOk && upright) {
+        const desiredOffset = shortestAngleDeltaDeg(trueHeading, raw.yawDeg);
+        if (!this.compassAnchored) {
+          this.compassOffsetDeg = desiredOffset;
+          this.compassAnchored = true;
+        } else if (!this.compassLocked && this.angularSpeedDegPerSec < 18) {
+          const diff = shortestAngleDeltaDeg(
+            desiredOffset,
+            this.compassOffsetDeg,
+          );
+          if (Math.abs(diff) < 40) {
+            this.compassOffsetDeg += clamp(diff * 0.015, -0.35, 0.35);
+          }
+        }
+      }
+    } else if (this.hasAbsoluteStream) {
+      this.source = 'absolute';
+      if (!this.compassAnchored) {
+        this.syncRelativeToAbsolute(false);
+      }
+    } else {
+      this.source = 'relative';
+    }
+  }
+
+  private handleAbsoluteEvent(e: DeviceOrientationEventExtended): void {
+    if (e.alpha === null || e.beta === null || e.gamma === null) return;
+    if (e.absolute === false) return;
+    this.ingestAbsoluteOrientation(
       e.alpha,
       e.beta,
       e.gamma,
       this.screenAngleDeg,
+      performance.now(),
     );
-
-    const raw = extractYawPitchRoll(q);
-
-    // Handle iOS webkitCompassHeading (magnetic north clockwise)
-    if (
-      typeof e.webkitCompassHeading === 'number' &&
-      Number.isFinite(e.webkitCompassHeading)
-    ) {
-      const trueHeading = normalizeAngle360(
-        e.webkitCompassHeading + this.declinationDeg,
-      );
-      this.lastCompassHeading = trueHeading;
-      const desiredOffset = shortestAngleDeltaDeg(trueHeading, raw.yawDeg);
-      if (!this.compassAnchored) {
-        this.compassOffsetDeg = desiredOffset;
-        this.compassAnchored = true;
-      } else if (!this.compassLocked) {
-        const diff = shortestAngleDeltaDeg(
-          desiredOffset,
-          this.compassOffsetDeg,
-        );
-        this.compassOffsetDeg += diff * 0.02;
-      }
-      this.source = 'compass';
-    } else if (isAbsoluteEvent && e.absolute !== false) {
-      // Android absolute orientation is referenced to magnetic north on most devices
-      // Apply WMM2025 declination when absolute event fires.
-      if (!this.compassAnchored) {
-        this.compassOffsetDeg = this.declinationDeg;
-        this.compassAnchored = true;
-      }
-      this.lastCompassHeading = normalizeAngle360(
-        raw.yawDeg + this.compassOffsetDeg,
-      );
-      this.source = 'absolute';
-    } else {
-      this.source = 'relative';
-    }
-
-    this.targetQuat.copy(q);
-    this.hasReading = true;
   }
 
-  sample(): OrientationSample {
+  private handleRelativeEvent(e: DeviceOrientationEventExtended): void {
+    if (e.alpha === null || e.beta === null || e.gamma === null) return;
+    this.ingestRelativeOrientation(e.alpha, e.beta, e.gamma, {
+      screenOrientationDeg: this.screenAngleDeg,
+      webkitCompassHeading: e.webkitCompassHeading,
+      webkitCompassAccuracy: e.webkitCompassAccuracy,
+      absolute: e.absolute,
+      nowMs: performance.now(),
+    });
+  }
+
+  sample(nowMs = typeof performance !== 'undefined' ? performance.now() : 0): OrientationSample {
     if (!this.hasReading) {
+      const yawDeg = normalizeAngle360(this.dragYawDeg);
+      const pitchDeg = clamp(this.dragPitchDeg, -70, 75);
+      const fallbackQ = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(degToRad(pitchDeg), degToRad(-yawDeg), 0, 'YXZ'),
+      );
       return {
-        yawDeg: normalizeAngle360(this.dragYawDeg),
-        pitchDeg: clamp(this.dragPitchDeg, -70, 75),
+        quaternion: fallbackQ,
+        yawDeg,
+        pitchDeg,
         rollDeg: 0,
         declinationDeg: this.declinationDeg,
         compassHeadingDeg: null,
         hasAbsolute: false,
+        usingGyroHold: false,
         source: 'none',
       };
     }
@@ -279,20 +497,48 @@ export class OrientationTracker {
     if (!this.hasSmooth) {
       this.smoothQuat.copy(this.targetQuat);
       this.hasSmooth = true;
+      this.lastSampleMs = nowMs;
     } else {
-      this.smoothQuat.slerp(this.targetQuat, 0.28);
+      const dtSec = clamp(
+        this.lastSampleMs > 0 ? (nowMs - this.lastSampleMs) / 1000 : 1 / 60,
+        0.004,
+        0.05,
+      );
+      this.lastSampleMs = nowMs;
+
+      // Velocity-adaptive exponential smoothing: steady when still, snappy when panning
+      const gapDeg = radToDeg(this.smoothQuat.angleTo(this.targetQuat));
+      const tau =
+        gapDeg > 2.5 ? 0.018 : gapDeg > 0.8 ? 0.035 : 0.062;
+      const t = 1 - Math.exp(-dtSec / tau);
+      this.smoothQuat.slerp(this.targetQuat, t);
     }
 
-    const base = extractYawPitchRoll(this.smoothQuat);
-    const totalYawOffset = this.compassOffsetDeg + this.dragYawDeg;
+    // For relative-driven tracking (Android dual-stream & iOS), compassOffsetDeg
+    // already includes declination. For absolute-only fallback, add declination dynamically.
+    const baseYawOffset = this.hasRelativeStream
+      ? this.compassOffsetDeg
+      : this.declinationDeg;
+    const totalYawOffset = baseYawOffset + this.dragYawDeg;
+
+    applyCalibrationOffsetsToQuaternion(
+      this.smoothQuat,
+      totalYawOffset,
+      this.dragPitchDeg,
+      this.finalQuat,
+    );
+
+    const finalYpr = extractYawPitchRoll(this.finalQuat);
 
     return {
-      yawDeg: normalizeAngle360(base.yawDeg + totalYawOffset),
-      pitchDeg: clamp(base.pitchDeg + this.dragPitchDeg, -75, 80),
-      rollDeg: base.rollDeg,
+      quaternion: this.finalQuat.clone(),
+      yawDeg: finalYpr.yawDeg,
+      pitchDeg: clamp(finalYpr.pitchDeg, -85, 85),
+      rollDeg: finalYpr.rollDeg,
       declinationDeg: this.declinationDeg,
       compassHeadingDeg: this.lastCompassHeading,
       hasAbsolute: this.source === 'absolute' || this.source === 'compass',
+      usingGyroHold: this.hasRelativeStream && this.compassAnchored,
       source: this.source,
     };
   }

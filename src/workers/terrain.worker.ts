@@ -48,6 +48,8 @@ function buildRadialTerrainMesh(
   const cols = nAz + 1;
   const vertCount = cols * nR;
   const positions = new Float32Array(vertCount * 3);
+  const normals = new Float32Array(vertCount * 3);
+  const elevations = new Float32Array(vertCount);
   const dists = new Float32Array(vertCount);
   const shades = new Float32Array(vertCount);
 
@@ -70,11 +72,12 @@ function buildRadialTerrainMesh(
       positions[vIdx * 3] = enu.x;
       positions[vIdx * 3 + 1] = enu.y;
       positions[vIdx * 3 + 2] = enu.z;
+      elevations[vIdx] = groundElev;
       dists[vIdx] = distM;
     }
   }
 
-  // Directional alpine hillshade (northwest sun) from grid neighbors
+  // Directional alpine hillshade (northwest sun) & true 3D surface normals
   const sunX = -0.6;
   const sunY = 0.58;
   const sunZ = -0.55;
@@ -113,8 +116,17 @@ function buildRadialTerrainMesh(
         nz = -nz;
       }
       const nLen = Math.hypot(nx, ny, nz) || 1;
-      const dot = (nx * sx + ny * sy + nz * sz) / nLen;
-      shades[ai * nR + ri] = Math.max(0.08, Math.min(1, 0.28 + dot * 0.72));
+      nx /= nLen;
+      ny /= nLen;
+      nz /= nLen;
+
+      const vIdx = ai * nR + ri;
+      normals[vIdx * 3] = nx;
+      normals[vIdx * 3 + 1] = ny;
+      normals[vIdx * 3 + 2] = nz;
+
+      const dot = nx * sx + ny * sy + nz * sz;
+      shades[vIdx] = Math.max(0.08, Math.min(1, 0.28 + dot * 0.72));
     }
   }
 
@@ -138,7 +150,7 @@ function buildRadialTerrainMesh(
     }
   }
 
-  return { positions, dists, shades, indices, stage };
+  return { positions, normals, elevations, dists, shades, indices, stage };
 }
 
 let peaksLoaded = false;
@@ -151,8 +163,8 @@ function emitTerrainStage(
   manualElevOffsetM: number,
 ) {
   const observerElevM = lastGroundElevM + EYE_HEIGHT_M + manualElevOffsetM;
-  const nAz = stage === 'coarse' ? 540 : 720;
-  const nR = stage === 'coarse' ? 140 : 200;
+  const nAz = stage === 'coarse' ? 540 : 960;
+  const nR = stage === 'coarse' ? 140 : 220;
 
   const mesh = buildRadialTerrainMesh(
     lastLat,
@@ -174,6 +186,8 @@ function emitTerrainStage(
     },
     [
       mesh.positions.buffer,
+      mesh.normals.buffer,
+      mesh.elevations.buffer,
       mesh.dists.buffer,
       mesh.shades.buffer,
       mesh.indices.buffer,

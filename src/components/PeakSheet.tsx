@@ -41,8 +41,7 @@ export function PeakSheet({ peak, units, onClose }: PeakSheetProps) {
         <button
           id="btn-close-peak-sheet"
           type="button"
-          className="icon-chip"
-          style={{ minWidth: 32, height: 32, padding: 0 }}
+          className="drawer-close-btn"
           onClick={onClose}
           aria-label="Close peak details"
         >
